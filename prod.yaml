@@ -1,0 +1,116 @@
+# Production compose file.
+# Usage: docker compose -f prod.yaml up -d --build
+#
+# Copy .env.example to .env and fill in all values before running.
+# The Cloudflare tunnel routes external HTTPS traffic to the app container
+# inside the Docker network — no ports need to be exposed to the internet.
+
+version: '3.8'
+
+services:
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER:-dbuser}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME:-data}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-dbuser} -d ${DB_NAME:-data}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  createbuckets:
+    image: minio/mc
+    depends_on:
+      - minio
+    restart: on-failure
+    entrypoint: >
+      /bin/sh -c "
+        sleep 10;
+        /usr/bin/mc alias set myminio http://minio:9000 ${MINIO_USER:-minioadmin} ${MINIO_PASSWORD} || exit 1;
+        /usr/bin/mc mb myminio/bucket || true;
+        /usr/bin/mc anonymous set public myminio/bucket || exit 1;
+        echo 'Bucket creation completed successfully';
+        exit 0;
+      "
+
+  app:
+    image: ${DOCKERHUB_USERNAME:?set DOCKERHUB_USERNAME}/data-automation:latest
+    container_name: data-automation
+    # No ports exposed — cloudflared reaches the app inside the Docker network.
+    # Uncomment the line below only if you also need direct server access.
+    # ports:
+    #   - "127.0.0.1:8081:8081"
+    environment:
+      DATABASE_URL: "postgres://${DB_USER:-dbuser}:${DB_PASSWORD}@db:5432/${DB_NAME:-data}"
+      # "*" removes CORS restrictions. Safe here because the frontend is served
+      # by this same process, so all browser requests are same-origin. If you
+      # later call this API from a separate domain, list it instead of "*".
+      CORS_ORIGINS: "*"
+    command: >
+      sh -c "
+        echo 'Waiting for PostgreSQL on db:5432...';
+        until nc -z db 5432; do sleep 1; done;
+        echo 'PostgreSQL is reachable, starting app...';
+        exec /app/data-automation
+      "
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  python:
+    build:
+      context: ./fastapi-template
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Cloudflare tunnel — routes your public domain to the app container.
+  # Create a tunnel at https://one.dash.cloudflare.com, point it at
+  # http://app:8081, then paste the token below (or in your .env file).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  minio_data:
+
